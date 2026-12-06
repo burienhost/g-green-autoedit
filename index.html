@@ -1242,7 +1242,7 @@ document.getElementById('authLogout').onclick=async()=>{try{if(authSession)await
 (async()=>{try{const stored=localStorage.getItem(AUTH_STORAGE)||sessionStorage.getItem(AUTH_STORAGE);if(stored){authSession=JSON.parse(stored);authVerified=false;document.getElementById('lpDashboard').hidden=true;document.querySelectorAll('[data-lp-auth]').forEach(b=>b.hidden=false);try{await authEnter(false)}catch(e){authSave(null);authRender(false);authSetMode('login')}}else{authRender(false)}}catch(e){authSave(null);authRender(false);authSetMode('login')}})();
 
 const presets={premium:{brightness:7,contrast:8,saturation:4,warmth:3,highlights:-8,shadows:10,subject:30},bright:{brightness:16,contrast:5,saturation:2,warmth:2,highlights:-14,shadows:18,subject:48},shade:{brightness:12,contrast:9,saturation:5,warmth:7,highlights:-5,shadows:16,subject:38},neutral:{brightness:0,contrast:0,saturation:0,warmth:0,highlights:0,shadows:0,subject:0}};
-const labels={brightness:'Exposure / brightness',contrast:'Contrast',saturation:'Saturation',warmth:'Warmth',highlights:'Highlights',shadows:'Shadows',subject:'Subject lift (dark people)'};let settings={...presets.premium},photos=[],selected=0,renderToken=0;let autoCorrections=[];let pushHandle=null,pushDownloadsExplicit=true,pullHandle=null,batchRunning=false,cancelRequested=false,lastReport=null;const PAGE_SIZE=16;let photoPage=0;let batchTimer=null,batchStartedAt=0,batchChecked=0,batchSuccessCount=0;let batchWakeLock=null;
+const labels={brightness:'Exposure / brightness',contrast:'Contrast',saturation:'Saturation',warmth:'Warmth',highlights:'Highlights',shadows:'Shadows',subject:'Subject lift (dark people)'};let settings={...presets.neutral},photos=[],selected=0,renderToken=0;let autoCorrections=[];let pushHandle=null,pushDownloadsExplicit=true,pullHandle=null,batchRunning=false,cancelRequested=false,lastReport=null;const PAGE_SIZE=16;let photoPage=0;let batchTimer=null,batchStartedAt=0,batchChecked=0,batchSuccessCount=0;let batchWakeLock=null;
 const $=id=>document.getElementById(id), sliders=$('sliders');
 $('previewToggle').textContent='Hide Before / After preview';$('previewToggle').setAttribute('aria-expanded','true');
 $('previewToggle').onclick=()=>{const show=$('previewArea').hidden;$('previewArea').hidden=!show;$('previewToggle').textContent=(show?'Hide':'Show')+' Before / After preview';$('previewToggle').setAttribute('aria-expanded',String(show))};
@@ -1251,8 +1251,9 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&batchRunn
 function duration(ms){const sec=Math.floor(Math.max(0,ms)/1000),h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;return (h?String(h).padStart(2,'0')+':':'')+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')}
 function updateBatchMonitor(phase,current=''){const total=photos.length,percent=total?Math.round(batchChecked/total*100):0;$('batchPhase').textContent=phase;$('batchCount').textContent=batchChecked+' / '+total;$('batchSuccess').textContent=String(batchSuccessCount);$('batchElapsed').textContent=batchStartedAt?duration(performance.now()-batchStartedAt):'00:00';$('batchFill').style.width=percent+'%';$('batchBar').setAttribute('aria-valuenow',String(percent));$('batchCurrent').textContent=current||('Completed '+percent+'%')}
 for(const key of Object.keys(labels)){const row=document.createElement('div');row.innerHTML='<label>'+labels[key]+'</label><div class="slider"><input type="range" min="-100" max="100" step="1" data-key="'+key+'"><output>0</output></div>';const input=row.querySelector('input');input.addEventListener('input',()=>{settings[key]=Number(input.value);row.querySelector('output').textContent=input.value;render()});sliders.append(row)}
+$('preset').value='auto';
 function sync(){sliders.querySelectorAll('input').forEach(i=>{i.value=settings[i.dataset.key];i.nextElementSibling.textContent=i.value})}sync();
-$('preset').onchange=()=>{settings={...(presets[$('preset').value]||presets.neutral)};sync();render()};$('reset').onclick=()=>{settings={...presets[$('preset').value]};sync();render()};
+$('preset').onchange=()=>{settings={...(presets[$('preset').value]||presets.neutral)};sync();render()};$('reset').onclick=()=>{settings={...(presets[$('preset').value]||presets.neutral)};sync();render()};
 function photoUrl(p){if(!p.url)p.url=URL.createObjectURL(p.file);return p.url}
 function releasePhoto(p){if(p?.url){URL.revokeObjectURL(p.url);p.url=null}}
 function showPage(page=0){
@@ -1634,6 +1635,35 @@ async function loadFiles(files){
 }
 $('files').onchange=async e=>{const files=Array.from(e.target.files||[]);e.target.value='';if(files.length)await pullImport(files,'selected photographs')};
 function choose(){const p=photos[selected];showPage(Math.floor(selected/PAGE_SIZE));$('original').hidden=$('canvas').hidden=!p;$('originalEmpty').hidden=$('editedEmpty').hidden=!!p;if(p){$('original').src=photoUrl(p);render()}}
+// Exposure decisions use luminance distribution and channel headroom, not a person's complexion.
+function snapicClamp(n,lo=0,hi=1){return Math.max(lo,Math.min(hi,n))}
+function snapicSmooth(lo,hi,n){const t=snapicClamp((n-lo)/(hi-lo));return t*t*(3-2*t)}
+function snapicExposureStats(d){
+ const hist=new Uint32Array(256);let dark=0,nearClip=0,bright=0,count=0;
+ for(let i=0;i<d.length;i+=4){
+  if(d[i+3]===0)continue;
+  const r=d[i],g=d[i+1],b=d[i+2],l=Math.round(.2126*r+.7152*g+.0722*b);
+  hist[l]++;count++;if(l<65)dark++;if(l>225)bright++;if(Math.max(r,g,b)>=250)nearClip++;
+ }
+ if(!count)return {p10:0,p50:128,p75:128,p90:128,p98:128,dark:0,bright:0,nearClip:0};
+ function quantile(q){let sum=0;for(let i=0;i<256;i++){sum+=hist[i];if(sum>=count*q)return i}return 255}
+ return {p10:quantile(.1),p50:quantile(.5),p75:quantile(.75),p90:quantile(.9),p98:quantile(.98),dark:dark/count,bright:bright/count,nearClip:nearClip/count};
+}
+function snapicAutoSettings(s){
+ // A dark background alone must not drive the exposure of the whole image.
+ const under=snapicSmooth(0,83,120-s.p50)*snapicSmooth(0,65,172-s.p75);
+ const over=snapicSmooth(160,225,s.p50)*snapicSmooth(205,250,s.p90);
+ const pressure=Math.max(snapicSmooth(190,248,s.p98),snapicSmooth(.008,.10,s.nearClip),snapicSmooth(.025,.22,s.bright));
+ const spread=s.p90-s.p10;
+ return {
+  brightness:Math.round(17*under*(1-.75*pressure)-22*over),
+  shadows:Math.round(24*under*(.40+.60*snapicSmooth(.12,.65,s.dark))*(1-.30*pressure)),
+  highlights:-Math.round(32*pressure+6*under),
+  contrast:Math.round(-5*snapicSmooth(105,185,spread)),
+  saturation:0,warmth:0,
+  subject:Math.round(12*under*(1-.65*pressure))
+ };
+}
 async function draw(photo,canvas){
  const img=new Image();img.src=photoUrl(photo);await img.decode();
  const scale=Math.min(1,3200/Math.max(img.naturalWidth,img.naturalHeight));
@@ -1642,80 +1672,73 @@ async function draw(photo,canvas){
  const ctx=canvas.getContext('2d',{willReadFrequently:true});
  ctx.drawImage(img,0,0,canvas.width,canvas.height);
  const image=ctx.getImageData(0,0,canvas.width,canvas.height),d=image.data,w=canvas.width,h=canvas.height;
- const correction=($('mode').value==='auto'?autoCorrections[photos.indexOf(photo)]:null)||{};
- const v=Object.fromEntries(Object.keys(settings).map(k=>[k,settings[k]+(correction[k]||0)]));
- // A low-resolution illumination map estimates where shadows actually occur.
  const gw=24,gh=24,sw=Math.min(480,w),sh=Math.max(1,Math.round(h*sw/w));
  const probe=document.createElement('canvas');probe.width=sw;probe.height=sh;
  const px=probe.getContext('2d',{willReadFrequently:true});px.drawImage(canvas,0,0,sw,sh);
  const pd=px.getImageData(0,0,sw,sh).data;
- const sums=new Float64Array(gw*gh),counts=new Uint32Array(gw*gh),hist=new Uint32Array(256);
- let bright=0,dark=0,centerDark=0,centerCount=0;
+ const auto=$('mode').value==='auto',index=photos.indexOf(photo);
+ // Preview and export use the same per-image analysis, even beyond the first 20 photos.
+ const correction=auto?(autoCorrections[index]||await analyse(photo)):{};
+ if(auto&&index>=0&&photos[index]===photo)autoCorrections[index]=correction;
+ const v=Object.fromEntries(Object.keys(settings).map(k=>[k,snapicClamp(settings[k]+(correction[k]||0),-100,100)]));
+ const sums=new Float64Array(gw*gh),counts=new Uint32Array(gw*gh);
  for(let y=0;y<sh;y++)for(let x=0;x<sw;x++){
-  const i=(y*sw+x)*4,r=pd[i],g=pd[i+1],b=pd[i+2];
-  const lum=Math.max(0,Math.min(255,Math.round(.2126*r+.7152*g+.0722*b)));
-  const k=Math.min(gh-1,Math.floor(y*gh/sh))*gw+Math.min(gw-1,Math.floor(x*gw/sw));
-  sums[k]+=lum/255;counts[k]++;hist[lum]++;
-  if(lum>210)bright++;if(lum<90)dark++;
-  if(x>sw*.25&&x<sw*.75&&y>sh*.13&&y<sh*.87){centerDark+=lum;centerCount++}
+  const i=(y*sw+x)*4,k=Math.min(gh-1,Math.floor(y*gh/sh))*gw+Math.min(gw-1,Math.floor(x*gw/sw));
+  sums[k]+=(.2126*pd[i]+.7152*pd[i+1]+.0722*pd[i+2])/255;counts[k]++;
  }
  const tiles=new Float32Array(gw*gh);
  for(let k=0;k<tiles.length;k++)tiles[k]=counts[k]?sums[k]/counts[k]:.5;
- let total=sw*sh,cum=0,median=128;
- for(let k=0;k<256;k++){cum+=hist[k];if(cum>=total*.5){median=k;break}}
- const centerMean=centerCount?centerDark/centerCount:median;
- const darkness=Math.max(0,Math.min(1,(125-median)/100));
- // Backlit subjects are often darker than the surrounding scene.
- const backlit=Math.max(0,Math.min(1,((median-centerMean)-8)/55))*
-               Math.max(0,Math.min(1,(bright/total-.025)/.15));
- const userExposure=v.brightness/450,shadowBoost=v.shadows/340,highlightAdjust=v.highlights/650;
- const subjectLift=Math.max(-.15,Math.min(.42,v.subject/250));
+ const exposure=Math.pow(2,v.brightness/65),shadow=v.shadows/340,subject=v.subject/380,highlight=v.highlights/300;
  const contrast=1+v.contrast/550,saturation=1+v.saturation/240,warmth=v.warmth*.12;
+ const natural=auto||Object.values(v).some(n=>n!==0);
+ if(!natural)return; // A neutral manual edit is an identity transform.
  for(let y=0;y<h;y++){
-  const gy=(y+.5)*gh/h-.5,y0=Math.max(0,Math.min(gh-1,Math.floor(gy))),y1=Math.min(gh-1,y0+1),fy=Math.max(0,Math.min(1,gy-y0));
+  const gy=(y+.5)*gh/h-.5,y0=snapicClamp(Math.floor(gy),0,gh-1),y1=Math.min(gh-1,y0+1),fy=snapicClamp(gy-y0);
   const cy=(y/h-.5)/.52;
   for(let x=0;x<w;x++){
-   const i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2];
-   const lum=Math.max(.0001,(.2126*r+.7152*g+.0722*b)/255);
-   const gx=(x+.5)*gw/w-.5,x0=Math.max(0,Math.min(gw-1,Math.floor(gx))),x1=Math.min(gw-1,x0+1),fx=Math.max(0,Math.min(1,gx-x0));
-   const top=tiles[y0*gw+x0]*(1-fx)+tiles[y0*gw+x1]*fx;
-   const bottom=tiles[y1*gw+x0]*(1-fx)+tiles[y1*gw+x1]*fx;
-   const local=top*(1-fy)+bottom*fy;
-   const shadowMask=Math.max(0,Math.min(1,(lum-.035)/.17))*Math.max(0,Math.min(1,(.75-lum)/.35));
-   const localMask=Math.max(0,Math.min(1,(.60-local)/.48));
+   const i=(y*w+x)*4,r=d[i],g=d[i+1],b=d[i+2];if(!d[i+3])continue;
+   const lum=(.2126*r+.7152*g+.0722*b)/255;
+   const peak=Math.max(r,g,b)/255;
+   const gx=(x+.5)*gw/w-.5,x0=snapicClamp(Math.floor(gx),0,gw-1),x1=Math.min(gw-1,x0+1),fx=snapicClamp(gx-x0);
+   const top=tiles[y0*gw+x0]*(1-fx)+tiles[y0*gw+x1]*fx,bottom=tiles[y1*gw+x0]*(1-fx)+tiles[y1*gw+x1]*fx,local=top*(1-fy)+bottom*fy;
+   // Soft colour protection only; this is not a face detector or skin-tone classifier.
+   const warmColour=snapicSmooth(8,36,r-b)*snapicSmooth(0,22,r-g)*snapicSmooth(-12,8,g-b);
+   const darkRegion=1-snapicSmooth(.20,.65,local);
+   const shadowMask=snapicSmooth(.015,.17,lum)*(1-snapicSmooth(.38,.72,lum));
+   const midMask=snapicSmooth(.045,.20,lum)*(1-snapicSmooth(.37,.68,lum));
    const cx=(x/w-.5)/.52,centerWeight=Math.exp(-1.7*(cx*cx+cy*cy));
-   const regionLift=(.075+.15*darkness+.18*backlit*centerWeight+shadowBoost*.22)*localMask*shadowMask;
-   const midSubject=Math.max(0,Math.min(1,(lum-.035)/.16))*Math.max(0,Math.min(1,(.73-lum)/.30));
-   const subjectCorrection=subjectLift*centerWeight*midSubject*(.45+.55*localMask);
-   let target=lum+regionLift+subjectCorrection;
-   target+=userExposure*shadowMask*.65;
-   // Gentle midtone lift, minimal effect on deep blacks and bright highlights.
-   const midMask=Math.max(0,1-Math.abs(lum-.42)/.42);
-   target+=darkness*.028*midMask;
-   target=(target-.44)*contrast+.44;
-   const shoulder=Math.max(0,Math.min(1,(lum-.70)/.25));
-   const preserve=shoulder*shoulder*(3-2*shoulder);
-   target=target*(1-.83*preserve)+lum*(.83*preserve);
-   target+=highlightAdjust*preserve*.30;
-   target=Math.max(0,Math.min(1,target));
-   const gain=Math.max(.75,Math.min(1.8,target/lum));
+   const shoulder=Math.max(snapicSmooth(.48,.90,lum),.8*snapicSmooth(.64,.99,peak));
+   let delta=lum*(exposure-1)+shadow*shadowMask*(.35+.65*darkRegion)+subject*midMask*darkRegion*(.55+.45*centerWeight);
+   if(delta>0){delta*=1-.85*shoulder;delta*=1-.30*warmColour;if(auto)delta=Math.min(delta,.105)}
+   let target=lum+delta;
+   target+=(target-.45)*(contrast-1)*Math.sin(Math.PI*snapicClamp(lum));
+   // Compress bright areas smoothly; avoid pushing glossy highlights and saturated clothing.
+   target+=highlight*shoulder*Math.min(.85,lum);
+   target=snapicClamp(target);
+   let gain=lum>0?snapicClamp(target/lum,.45,2.5):1;
+   if(gain>1&&peak>0)gain=Math.min(gain,Math.max(1,.985/peak));
    let rr=r*gain,gg=g*gain,bb=b*gain;
-   // Reduce colour changes in plausible skin-colour pixels without claiming face detection.
-   const skin=r>65&&g>32&&b>18&&r>g*1.10&&g>b*.88&&r-b>17;
-   if(skin){rr=rr*.83+r*.17;gg=gg*.83+g*.17;bb=bb*.83+b*.17}
-   rr+=warmth;bb-=warmth;
+   // Preserve colour relationships instead of multiplying warm chroma with exposure.
+   const chromaProtection=delta>0?warmColour*snapicClamp(delta/.12)*.30:0;
+   const sat=(1+(saturation-1)*(1-.72*warmColour))*(1-chromaProtection);
+   rr+=warmth*(1-.72*warmColour);bb-=warmth*(1-.72*warmColour);
    const gray=.2126*rr+.7152*gg+.0722*bb;
-   const sat=skin?1+(saturation-1)*.3:saturation;
-   d[i]=Math.max(0,Math.min(255,gray+(rr-gray)*sat));
-   d[i+1]=Math.max(0,Math.min(255,gray+(gg-gray)*sat));
-   d[i+2]=Math.max(0,Math.min(255,gray+(bb-gray)*sat));
+   d[i]=snapicClamp(gray+(rr-gray)*sat,0,255);
+   d[i+1]=snapicClamp(gray+(gg-gray)*sat,0,255);
+   d[i+2]=snapicClamp(gray+(bb-gray)*sat,0,255);
   }
  }
  ctx.putImageData(image,0,0);
 }
-async function analyse(photo){const img=new Image();img.src=photoUrl(photo);await img.decode();const c=document.createElement('canvas');const scale=Math.min(1,300/Math.max(img.naturalWidth,img.naturalHeight));c.width=Math.max(1,Math.round(img.naturalWidth*scale));c.height=Math.max(1,Math.round(img.naturalHeight*scale));const x=c.getContext('2d');x.drawImage(img,0,0,c.width,c.height);const d=x.getImageData(0,0,c.width,c.height).data;let sum=0,dark=0,bright=0,count=0;for(let i=0;i<d.length;i+=16){const l=.2126*d[i]+.7152*d[i+1]+.0722*d[i+2];sum+=l;dark+=l<75?1:0;bright+=l>220?1:0;count++}const mean=sum/count;return {brightness:Math.round(Math.max(-10,Math.min(16,(130-mean)*.22))),shadows:Math.round(Math.max(0,Math.min(28,dark/count*36))),highlights:-Math.round(Math.max(0,Math.min(28,bright/count*50))),contrast:mean<95?3:2,saturation:1,warmth:1,subject:Math.round(Math.max(18,Math.min(65,24+dark/count*38+bright/count*12)))}}
+async function analyse(photo){
+ const img=new Image();img.src=photoUrl(photo);await img.decode();
+ const c=document.createElement('canvas'),scale=Math.min(1,480/Math.max(img.naturalWidth,img.naturalHeight));
+ c.width=Math.max(1,Math.round(img.naturalWidth*scale));c.height=Math.max(1,Math.round(img.naturalHeight*scale));
+ const x=c.getContext('2d');x.drawImage(img,0,0,c.width,c.height);
+ return snapicAutoSettings(snapicExposureStats(x.getImageData(0,0,c.width,c.height).data));
+}
 $('mode').onchange=()=>{settings={...presets.neutral};sync();if($('mode').value==='auto'&&photos.length&&!autoCorrections.length){$('process').click()}else render()};
-$('process').onclick=async()=>{if(!photos.length)return;$('process').disabled=true;$('progress').textContent='Analysing photos…';autoCorrections=[];$('mode').value='auto';settings={...presets.neutral};sync();for(let i=0;i<Math.min(photos.length,20);i++){try{autoCorrections[i]=await analyse(photos[i]);$('progress').textContent='Preview analysed '+(i+1)+' / '+Math.min(photos.length,20)+' photos';}catch(e){autoCorrections[i]={}}finally{if(i!==selected)releasePhoto(photos[i])}}$('process').disabled=false;$('progress').textContent='Auto-edit ready for '+photos.length+' photos. Select thumbnails to review, fine-tune, then export.';render()};
+$('process').onclick=async()=>{if(!photos.length)return;$('process').disabled=true;$('progress').textContent='Analysing photos…';autoCorrections=[];$('mode').value='auto';$('preset').value='auto';settings={...presets.neutral};sync();for(let i=0;i<Math.min(photos.length,20);i++){try{autoCorrections[i]=await analyse(photos[i]);$('progress').textContent='Preview analysed '+(i+1)+' / '+Math.min(photos.length,20)+' photos';}catch(e){autoCorrections[i]={}}finally{if(i!==selected)releasePhoto(photos[i])}}$('process').disabled=false;$('progress').textContent='Auto-edit ready for '+photos.length+' photos. Select thumbnails to review, fine-tune, then export.';render()};
 async function render(){if(!photos.length)return;const token=++renderToken;const canvas=$('canvas'),offscreen=document.createElement('canvas'),photo=photos[selected];try{await draw(photo,offscreen);if(token!==renderToken)return;canvas.width=offscreen.width;canvas.height=offscreen.height;canvas.getContext('2d').drawImage(offscreen,0,0);$('status').textContent='Preview ready · '+photo.file.name}catch(err){$('status').textContent='Cannot decode this image in the browser: '+err.message}}
 async function jpegBlob(canvas){return await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('JPEG encoding failed')),'image/jpeg',.92))}
 function triggerJpegDownload(blob,name){const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name.replace(/\\.[^.]+$/,'')+'-g-green.jpg';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000)}
